@@ -1,66 +1,34 @@
-FROM node:20-bullseye
+# ============================================
+# 全栈 Dockerfile — Node.js 后端 + Node.js 前端
+# docker build -t app . && docker run -p 80:80 app
+# ============================================
 
-# 避免安装过程中的交互提示
-ENV DEBIAN_FRONTEND=noninteractive
+# Stage 1: 构建前端
+FROM node:20-alpine AS frontend-builder
+WORKDIR /app/frontend
+COPY repo/frontend/package*.json ./
+RUN npm config set registry https://registry.npmmirror.com && npm install
+COPY repo/frontend/ ./
+RUN npm run build
 
-# 安装 PostgreSQL 和基础工具
-RUN apt-get update && apt-get install -y \
-    postgresql \
-    postgresql-contrib \
-    git \
-    curl \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
+# Stage 2: 最终镜像（后端 + Nginx）
+FROM node:20-alpine
 WORKDIR /app
 
-# 复制整个仓库代码
-COPY repo/ .
+RUN apk add --no-cache nginx supervisor git
 
-# 配置 PostgreSQL
-# 注意：在 Docker 构建过程中启动服务需要特殊处理，通常在 entrypoint 中启动
-# 这里我们先准备好数据库目录
-USER postgres
-RUN /etc/init.d/postgresql start && \
-    psql --command "CREATE USER chatuser WITH SUPERUSER PASSWORD 'chatpass';" && \
-    createdb -O chatuser chatdb
-USER root
+COPY repo/backend/package*.json /app/backend/
+WORKDIR /app/backend
+RUN npm config set registry https://registry.npmmirror.com && npm install
+COPY repo/ /app/
+RUN npm run build
 
-# 设置环境变量
-ENV DATABASE_URL="postgresql://chatuser:chatpass@localhost:5432/chatdb?schema=public"
-ENV JWT_SECRET="super_secret_dev_key_123"
-ENV PORT=18889
-ENV VITE_API_URL="http://localhost:18889"
-ENV CORS_ORIGIN="http://localhost:18888"
-ENV NODE_ENV=development
+WORKDIR /app
+COPY --from=frontend-builder /app/frontend/dist /usr/share/nginx/html
+COPY repo/frontend/nginx.conf /etc/nginx/http.d/default.conf
+COPY .git /app/.git
 
-# 安装依赖
-# 后端
-RUN cd backend && npm install && npx prisma generate
-# 前端
-RUN cd frontend && npm install && npm run build
+RUN printf '[supervisord]\nnodaemon=true\n\n[program:nginx]\ncommand=nginx -g "daemon off;"\nautorestart=true\n\n[program:backend]\ncommand=node dist/server.js\ndirectory=/app/backend\nautorestart=true\n' > /etc/supervisord.conf
 
-# 创建自启动脚本
-RUN echo '#!/bin/bash\n\
-set -e\n\
-echo "🎬 Starting PostgreSQL..."\n\
-service postgresql start\n\
-\n\
-echo "📂 Running Database Migrations..."\n\
-cd /app/backend\n\
-npx prisma migrate deploy\n\
-\n\
-echo "🚀 Starting Backend Server on port 18889..."\n\
-npm run dev & \n\
-\n\
-echo "🌐 Starting Frontend Server on port 18888..."\n\
-cd /app/frontend\n\
-# 使用 vite 启动并指定端口\n\
-npx vite --port 18888 --host\n\
-' > /app/start.sh && chmod +x /app/start.sh
-
-# 暴露非标准端口
-EXPOSE 18888 18889
-
-# 默认启动命令
-CMD ["/app/start.sh"]
+EXPOSE 80
+CMD ["supervisord", "-c", "/etc/supervisord.conf"]
